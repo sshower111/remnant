@@ -91,6 +91,9 @@ def create_app(
                 "tried": bool(r["tried"]),
                 "thumbnail_url": thumbnail_url(r),
                 "platform": _video(r["source_url"])["platform"],
+                # Changes whenever the recipe's detail does (not for marks): the app refreshes
+                # its saved copy when this differs from the copy's own updated_at.
+                "updated_at": r["updated_at"],
             }
             for r in list_recipes(conn, _STATUSES[status])
         ]
@@ -112,6 +115,7 @@ def create_app(
             "tried": bool(r["tried"]),
             "thumbnail_url": thumbnail_url(r),
             "recipe_page_url": r["recipe_page_url"],
+            "updated_at": r["updated_at"],
             "video": _video(r["source_url"]),
             "ingredients": r["ingredients"],
             "steps": [
@@ -218,27 +222,20 @@ def create_app(
 def _ingest_with_settings(url: str, refresh: bool = False) -> Any:
     """One shared link through the same pipeline as `main.py ingest --skip-existing` (or a
     plain re-ingest with ``refresh``), on its own connection (it runs on the queue's worker
-    thread)."""
+    thread). A post saved for later that "Check again" finds still without a list stays
+    saved for later: ``save_recipe`` keeps the label of a post re-saved without one."""
     from config import settings
-    from db import backfill_status, find_recipe_id
+    from db import backfill_status
     from pipeline.ingest import ingest_url
-    from pipeline.urls import canonical_url, classify_missing_recipe
+    from pipeline.urls import classify_missing_recipe
 
     conn = connect(settings.db_path)
     try:
-        before = find_recipe_id(conn, canonical_url(url))
-        kept = before is not None and conn.execute(
-            "SELECT status FROM recipes WHERE id = ?", (before,)).fetchone()[0] == "needs_recipe"
         result = ingest_url(url, conn, settings, skip_existing=not refresh)
         backfill_status(conn, classify_missing_recipe)  # label posts without a list, as the CLI does
-        if kept:
-            # Saved for later in the app: "Check again" finding no recipe yet keeps it there.
-            conn.execute("UPDATE recipes SET status = 'needs_recipe' WHERE id = ? AND status = 'not_recipe'",
-                         (result.recipe_id,))
-            conn.commit()
         row = conn.execute("SELECT status, title FROM recipes WHERE id = ?", (result.recipe_id,)).fetchone()
         if row:
-            result.recipe_status = result.recipe_status or row[0]
+            result.recipe_status = row[0]  # as stored
             result.title = result.title or row[1]
         return result
     finally:

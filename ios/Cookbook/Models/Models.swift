@@ -16,6 +16,8 @@ nonisolated struct RecipeSummary: Codable, Identifiable, Hashable {
     var tried: Bool
     let thumbnailUrl: String?
     let platform: String?        // "instagram" | "youtube" | "tiktok" | null
+    /// When the recipe last changed on the server; nil from a server or saved copy older than it.
+    let updatedAt: String?
 }
 
 nonisolated struct Recipe: Codable, Identifiable {
@@ -29,6 +31,8 @@ nonisolated struct Recipe: Codable, Identifiable {
     var tried: Bool
     let thumbnailUrl: String?
     let recipePageUrl: String?
+    /// Compared with the list's `updatedAt` to tell when this saved copy is out of date.
+    let updatedAt: String?
     let video: Video
     let ingredients: [Ingredient]
     let steps: [Step]

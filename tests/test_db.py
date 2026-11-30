@@ -217,3 +217,37 @@ def test_connection_usable_from_another_thread(tmp_path):
     worker.join()
     assert result == [1]
     conn.close()
+
+
+def test_resave_without_a_list_keeps_its_label(conn):
+    rid = save_recipe(conn, source_url="https://example.com/l", title="Cake", ingredients=[], status="needs_recipe")
+    save_recipe(conn, source_url="https://example.com/l", title="Cake", ingredients=[], status="not_recipe")
+    assert get_recipe(conn, rid)["status"] == "needs_recipe"
+    save_recipe(conn, source_url="https://example.com/l", title="Cake", ingredients=[ing("flour")])
+    assert get_recipe(conn, rid)["status"] == "ready"
+    # Losing its list: a ready recipe has no label to keep, so the given one applies.
+    save_recipe(conn, source_url="https://example.com/l", title="Cake", ingredients=[], status="not_recipe")
+    assert get_recipe(conn, rid)["status"] == "not_recipe"
+
+
+def test_updated_at_changes_with_what_the_app_shows(conn, monkeypatch):
+    from db import normalize, renormalize_ingredients, set_marks, set_short_steps, set_status, set_thumbnail
+
+    def bumped(change, recipe_id=1):
+        conn.execute("UPDATE recipes SET updated_at = 'old'")
+        conn.commit()
+        change()
+        return get_recipe(conn, recipe_id)["updated_at"] != "old"
+
+    empty = save_recipe(conn, source_url="https://example.com/e", title="Vlog", ingredients=[])
+    assert bumped(lambda: save_recipe(conn, source_url="https://example.com/1", title="Shrimp", ingredients=[ing("shrimp")]))
+    assert bumped(lambda: set_short_steps(conn, 1, ["Melt"]))
+    assert bumped(lambda: set_thumbnail(conn, 1, "1.jpg"))
+    assert bumped(lambda: set_status(conn, empty, "needs_recipe"), empty)
+    monkeypatch.setitem(normalize.ALIASES, "shrimp", "prawn")
+    assert bumped(lambda: renormalize_ingredients(conn))
+    assert not bumped(lambda: renormalize_ingredients(conn), 2)  # unchanged recipes keep theirs
+    assert not bumped(lambda: set_marks(conn, 1, favorite=True))  # marks are applied on the phone
+    # To the millisecond, so two changes within one second still differ.
+    save_recipe(conn, source_url="https://example.com/1", title="A", ingredients=[ing("shrimp")])
+    assert len(get_recipe(conn, 1)["updated_at"]) == len("2026-11-30 10:15:42.123")

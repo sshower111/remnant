@@ -337,3 +337,17 @@ def test_cli_shorten_steps_fills_only_missing(monkeypatch, tmp_path, capsys):
     calls.clear()
     assert main.main(["shorten-steps", str(done)]) == 0
     assert calls == [["Steep the tea bag."]]
+
+
+def test_reparse_keeps_written_steps_when_new_parse_has_none(monkeypatch):
+    conn = connect(":memory:")
+    rid = save_recipe(conn, source_url="https://www.instagram.com/p/W1/", title="Banana Bread",
+                      ingredients=[{"name": "banana", "amount": 3}], description="3 bananas. Mash, then bake.",
+                      steps=["Mash the bananas.", "Bake at 350°F."], short_steps=["Mash", None])
+    fake_parse(monkeypatch, FULL.model_copy(update={"steps": []}))
+    result = ingest.reparse_recipe(conn, rid, settings)
+    after = get_recipe(conn, rid)
+    assert (after["steps"], after["short_steps"]) == (["Mash the bananas.", "Bake at 350°F."], ["Mash", None])
+    assert after["step_times"] == [None, None]
+    assert len(after["ingredients"]) == 3  # the rest of the new parse is saved
+    assert result.recipe.steps == after["steps"]

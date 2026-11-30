@@ -52,7 +52,7 @@ final class RecipeStore {
             OfflineStore.saveList(fresh)
             OfflineStore.saveList(kept, named: "saved")
             OfflineStore.prune(keeping: Set((fresh + kept).map(\.id)))
-            await saveMissingRecipes(fresh + kept)
+            await saveChangedRecipes(fresh + kept)
         } catch {
             if recipes != nil {
                 offlineSince = savedAt ?? .now  // keep the saved copy on screen
@@ -160,15 +160,25 @@ final class RecipeStore {
         OfflineStore.saveRecipe(recipe)
     }
 
-    /// Fetches, one at a time and quietly, the recipes never opened on this phone, so the
-    /// whole cookbook works offline. Small JSON files; photos come with the feed.
-    private func saveMissingRecipes(_ list: [RecipeSummary]) async {
-        let missing = list.map(\.id).filter { details[$0] == nil }
-        guard !missing.isEmpty, let api = try? APIClient.current() else { return }
-        for id in missing {
-            guard let recipe = try? await api.recipe(id: id) else { return }  // PC gone: try next launch
-            details[id] = recipe
-            OfflineStore.saveRecipe(recipe)
+    /// Fetches, one at a time and quietly, the recipes this phone has no copy of, or an older
+    /// one (re-parsed, given a recipe page or new short steps on the PC), so the whole
+    /// cookbook, and ingredient search over it, works offline and up to date. Small JSON
+    /// files; photos come with the feed.
+    private func saveChangedRecipes(_ list: [RecipeSummary]) async {
+        let changed = list.filter { summary in
+            details[summary.id].map { $0.updatedAt != summary.updatedAt } ?? true
+        }.map(\.id)
+        guard !changed.isEmpty, let api = try? APIClient.current() else { return }
+        for id in changed {
+            do {
+                let recipe = try await api.recipe(id: id)
+                details[id] = recipe
+                OfflineStore.saveRecipe(recipe)
+            } catch is URLError {
+                return  // the PC is out of reach (or the task was cancelled): try on the next load
+            } catch {
+                continue  // only this recipe failed (removed meanwhile, or didn't decode): go on
+            }
         }
     }
 

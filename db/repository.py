@@ -9,6 +9,14 @@ from typing import Any
 
 from db.normalize import normalize_ingredient_name, normalize_unit
 
+# Labels for a post without an ingredient list (``ready`` is for those with one).
+_WITHOUT_LIST = ("needs_recipe", "not_recipe")
+
+# ``recipes.updated_at``: when what the app shows of a recipe last changed (not the user's
+# marks). The app compares it with its saved copy to know what to fetch again, so it has
+# millisecond precision: two changes within one second must still differ.
+_NOW = "strftime('%Y-%m-%d %H:%M:%f', 'now')"
+
 
 def get_or_create_ingredient(conn: sqlite3.Connection, name: str) -> int:
     conn.execute("INSERT OR IGNORE INTO ingredients(name) VALUES (?)", (name,))
@@ -46,7 +54,9 @@ def save_recipe(
 
     A recipe with ingredient lines is always ``ready``. Without any, ``status`` says why
     (``needs_recipe`` or ``not_recipe``; left NULL if not given, for ``backfill_status``)
-    and ``status_note`` can give details.
+    and ``status_note`` can give details. A post saved again still without a list keeps the
+    label it has (re-ingest, ``reparse``, the app's Check again): the user may have set it in
+    the app (Save for later, Remove).
 
     ``short_steps`` are the island versions of ``steps``, by position (missing ones are NULL);
     ``step_times`` likewise the second each step starts in the video.
@@ -54,12 +64,14 @@ def save_recipe(
     sources = ",".join(dict.fromkeys(s for s in ingredient_sources if s)) or None
 
     with conn:
+        before = conn.execute("SELECT status FROM recipes WHERE source_url = ?", (source_url,)).fetchone()
         recipe_id = conn.execute(
-            """
+            f"""
             INSERT INTO recipes (source_url, video_id, title, uploader, description,
                                  transcript, transcript_source, on_screen_text, recipe_page_url,
-                                 recipe_page_text, ingredient_sources, yield_label, raw_llm_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 recipe_page_text, ingredient_sources, yield_label, raw_llm_json,
+                                 updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {_NOW})
             ON CONFLICT(source_url) DO UPDATE SET
                 video_id = excluded.video_id,
                 title = excluded.title,
@@ -73,7 +85,7 @@ def save_recipe(
                 ingredient_sources = excluded.ingredient_sources,
                 yield_label = excluded.yield_label,
                 raw_llm_json = excluded.raw_llm_json,
-                updated_at = datetime('now')
+                updated_at = excluded.updated_at
             RETURNING id
             """,
             (source_url, video_id, title, uploader, description,
@@ -110,7 +122,9 @@ def save_recipe(
 
         if position:
             status, status_note = "ready", None
-        elif status not in ("needs_recipe", "not_recipe"):
+        elif before is not None and before[0] in _WITHOUT_LIST:
+            status = before[0]
+        elif status not in _WITHOUT_LIST:
             status = None  # unknown: backfill_status classifies it from the caption
         conn.execute(
             "UPDATE recipes SET status = ?, status_note = ? WHERE id = ?", (status, status_note, recipe_id)
@@ -126,7 +140,8 @@ def set_status_note(conn: sqlite3.Connection, recipe_id: int, note: str | None) 
 
 def set_thumbnail(conn: sqlite3.Connection, recipe_id: int, file_name: str | None) -> None:
     with conn:
-        conn.execute("UPDATE recipes SET thumbnail_file = ? WHERE id = ?", (file_name, recipe_id))
+        conn.execute(f"UPDATE recipes SET thumbnail_file = ?, updated_at = {_NOW} WHERE id = ?",
+                     (file_name, recipe_id))
 
 
 def set_marks(
@@ -161,8 +176,13 @@ def set_status(conn: sqlite3.Connection, recipe_id: int, status: str) -> str | N
     if row[1]:
         raise ValueError("this recipe has an ingredient list, so it stays ready")
     with conn:
-        conn.execute("UPDATE recipes SET status = ? WHERE id = ?", (status, recipe_id))
+        conn.execute(f"UPDATE recipes SET status = ?, updated_at = {_NOW} WHERE id = ?", (status, recipe_id))
     return status
+
+
+def get_status(conn: sqlite3.Connection, recipe_id: int) -> str | None:
+    row = conn.execute("SELECT status FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+    return row[0] if row else None
 
 
 def backfill_status(conn: sqlite3.Connection, classify_empty: Callable[[str | None], str]) -> int:
@@ -178,7 +198,7 @@ def backfill_status(conn: sqlite3.Connection, classify_empty: Callable[[str | No
     ).fetchall()
     with conn:
         conn.executemany(
-            "UPDATE recipes SET status = ? WHERE id = ?",
+            f"UPDATE recipes SET status = ?, updated_at = {_NOW} WHERE id = ?",
             [("ready" if lines else classify_empty(description), rid) for rid, description, lines in rows],
         )
     return len(rows)
@@ -195,15 +215,17 @@ def renormalize_ingredients(
     """
     rows = conn.execute(
         """
-        SELECT ri.id, ri.raw_name, i.name
+        SELECT ri.id, ri.recipe_id, ri.raw_name, i.name
         FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id
         """
     ).fetchall()
     changes: dict[tuple[str, str, str], list[int]] = {}
-    for line_id, raw_name, old_name in rows:
+    changed_recipes: set[int] = set()
+    for line_id, recipe_id, raw_name, old_name in rows:
         new_name = normalize_ingredient_name(raw_name)
         if new_name and new_name != old_name:
             changes.setdefault((raw_name, old_name, new_name), []).append(line_id)
+            changed_recipes.add(recipe_id)
     if dry_run or not changes:
         return sorted(changes)
 
@@ -217,6 +239,9 @@ def renormalize_ingredients(
         conn.execute(
             "DELETE FROM ingredients WHERE id NOT IN (SELECT ingredient_id FROM recipe_ingredients)"
         )
+        # The app's ingredient search reads canonical names, so its copies need fetching again.
+        conn.executemany(f"UPDATE recipes SET updated_at = {_NOW} WHERE id = ?",
+                         [(recipe_id,) for recipe_id in changed_recipes])
     return sorted(changes)
 
 
@@ -262,6 +287,7 @@ def set_short_steps(conn: sqlite3.Connection, recipe_id: int, short_steps: Itera
             "UPDATE recipe_steps SET short_text = ? WHERE recipe_id = ? AND position = ?",
             [(short, recipe_id, n) for n, short in enumerate(short_steps)],
         )
+        conn.execute(f"UPDATE recipes SET updated_at = {_NOW} WHERE id = ?", (recipe_id,))
 
 
 def list_recipes(
@@ -276,6 +302,7 @@ def list_recipes(
             """
             SELECT r.id, r.title, r.source_url, r.yield_label, r.uploader, r.description,
                    r.status, r.status_note, r.video_id, r.thumbnail_file, r.favorite, r.tried, r.hidden,
+                   r.updated_at,
                    COUNT(DISTINCT ri.ingredient_id) AS ingredient_count,
                    (SELECT COUNT(*) FROM recipe_steps rs WHERE rs.recipe_id = r.id) AS step_count
             FROM recipes r

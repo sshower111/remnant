@@ -1,13 +1,14 @@
 import dataclasses
 
 import pytest
+import requests
 
 from config import settings
 from db import connect, get_recipe, list_recipes
 from pipeline import ingest
 from pipeline.downloader import MediaAssets
 from pipeline.ingest import ingest_url, ingredient_sources, looks_incomplete
-from pipeline.parser import Ingredient, ParsedRecipe
+from pipeline.parser import Ingredient, OllamaError, ParsedRecipe
 from pipeline.webrecipe import WebRecipe
 
 
@@ -46,11 +47,12 @@ class FakePipeline:
         self.page = None  # WebRecipe the fake recipe-page fetch returns
         self.page_error = None
         self.page_fetches = []
+        self.resolved_url = None  # where yt-dlp says a short link leads
 
     def download(self, url, out_dir, caption_langs):
         self.downloads.append(url)
         return MediaAssets(
-            url=url, video_id="X1", title="Toast video", description=self.description,
+            url=self.resolved_url or url, video_id="X1", title="Toast video", description=self.description,
             uploader="chef", duration=30.0, audio_path=None, caption_path=None, caption_text="",
         )
 
@@ -67,6 +69,8 @@ class FakePipeline:
         ingredients = self.parses.pop(0) if self.parses else [
             Ingredient(name="bread", amount=2), Ingredient(name="butter", amount=1), Ingredient(name="honey")
         ]
+        if isinstance(ingredients, Exception):  # the model failing on this call
+            raise ingredients
         sources = ["description"] + (["on_screen"] if kwargs["on_screen"] else []) + (
             ["recipe_page"] if kwargs["recipe_page"] else [])
         return ParsedRecipe(title=f"Toast {len(self.prompts)}", sources=sources, yield_label="serves 1",
@@ -119,6 +123,19 @@ def test_ingest_skip_existing_does_not_download(fake, cfg):
     assert skipped.recipe_id == added.recipe_id
     assert skipped.recipe is None
     assert fake.downloads == ["https://www.instagram.com/p/X1/"]
+    assert get_recipe(conn, added.recipe_id)["title"] == "Toast 1"
+
+
+def test_skip_existing_checks_short_links_once_resolved(fake, cfg):
+    conn = connect(":memory:")
+    added = ingest_url("https://www.tiktok.com/@chef/video/123", conn, cfg)
+    # TikTok's share link says nothing about the post until yt-dlp follows it.
+    fake.resolved_url = "https://www.tiktok.com/@chef/video/123?is_from_webapp=1"
+    skipped = ingest_url("https://vt.tiktok.com/ZSabc/", conn, cfg, skip_existing=True)
+
+    assert (skipped.status, skipped.recipe_id) == ("skipped", added.recipe_id)
+    assert skipped.source_url == "https://www.tiktok.com/@chef/video/123"
+    assert len(fake.prompts) == 1  # no second parse, and the stored recipe is left alone
     assert get_recipe(conn, added.recipe_id)["title"] == "Toast 1"
 
 
@@ -264,6 +281,21 @@ def test_ocr_still_runs_when_page_is_unavailable(fake, cfg):
     assert len(fake.page_fetches) == 1
     assert fake.ocr_calls == 1
     assert len(result.recipe.ingredients) == 3
+
+
+@pytest.mark.parametrize("failure", [OllamaError("Ollama did not answer within 180s"),
+                                     requests.HTTPError("500 Server Error")])
+def test_failed_retry_parse_keeps_first_parse(fake, cfg, failure):
+    fake.parses = [[Ingredient(name="bread")], failure, failure]  # page retry and OCR retry both fail
+    fake.page = PAGE
+    conn = connect(":memory:")
+    result = ingest_url("https://www.instagram.com/p/X1/", conn, cfg)
+
+    assert len(fake.prompts) == 3
+    assert [i.name for i in result.recipe.ingredients] == ["bread"]
+    stored = get_recipe(conn, result.recipe_id)
+    assert [i["name"] for i in stored["ingredients"]] == ["bread"]
+    assert (stored["status"], stored["recipe_page_url"]) == ("ready", PAGE.url)
 
 
 def test_complete_parse_skips_recipe_page(fake, cfg):
@@ -419,3 +451,22 @@ def test_import_recipe_page_bad_file_leaves_note_alone(fake, cfg, tmp_path):
     with pytest.raises(ingest.RecipePageError, match="no ingredient lines"):
         ingest.import_recipe_page(conn, rid, cfg, file=empty)
     assert get_recipe(conn, rid)["status_note"] is None
+
+
+def test_reingest_without_a_list_keeps_the_users_label(fake, cfg):
+    from db import set_status
+
+    conn = connect(":memory:")
+    fake.parses = [[], [], [], []]
+    fake.on_screen = ""
+    fake.description = "food vlog day 3 #eats"
+    rid = ingest_url("https://www.instagram.com/p/X2/", conn, cfg).recipe_id
+    assert get_recipe(conn, rid)["status"] == "not_recipe"
+
+    set_status(conn, rid, "needs_recipe")  # "Save for later" in the app
+    assert ingest_url("https://www.instagram.com/p/X2/", conn, cfg).recipe_status == "needs_recipe"
+
+    set_status(conn, rid, "not_recipe")  # "Remove", although the caption now links a page
+    fake.description = "recipe at https://blog.example.com/x/"
+    assert ingest_url("https://www.instagram.com/p/X2/", conn, cfg).recipe_status == "not_recipe"
+    assert get_recipe(conn, rid)["status"] == "not_recipe"

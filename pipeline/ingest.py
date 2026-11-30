@@ -13,7 +13,7 @@ from typing import Literal
 import requests
 
 from config import Settings, settings as default_settings
-from db import find_recipe_id, get_recipe, save_recipe, set_short_steps, set_status_note
+from db import find_recipe_id, get_recipe, get_status, save_recipe, set_short_steps, set_status_note
 from pipeline.downloader import MediaAssets, download_media, download_video
 from pipeline.parser import (
     Ingredient, OllamaError, ParsedRecipe, VisualRecipe, ingredient_line, parse_recipe, parse_visual_recipe,
@@ -282,6 +282,17 @@ def _better(retry: ParsedRecipe, current: ParsedRecipe | None) -> ParsedRecipe:
     return retry if current is None or len(retry.ingredients) >= len(current.ingredients) else current
 
 
+def _retry_parse(inputs: ParseInputs, cfg: Settings, current: ParsedRecipe | None) -> ParsedRecipe | None:
+    """A fallback parse with more text (the recipe page, on-screen text). Best effort like
+    the fallbacks themselves: a model failure (timeout, HTTP error) is logged and keeps the
+    parse already made instead of failing the ingest."""
+    try:
+        return _better(_parse(inputs, cfg), current)
+    except (OllamaError, requests.RequestException) as exc:
+        log.warning("Re-parse skipped, keeping the first parse: %s", exc)
+        return current
+
+
 def ingest_url(
     url: str,
     conn: sqlite3.Connection,
@@ -302,6 +313,13 @@ def ingest_url(
     media = download_media(url, cfg.downloads_dir, caption_langs=cfg.caption_langs)
     video = VideoFile(media.url or url, cfg)
     try:
+        # Prefer yt-dlp's resolved URL (follows short links); fall back to the input.
+        source_url = canonical_url(media.url or url)
+        if skip_existing and (existing_id := find_recipe_id(conn, source_url)) is not None:
+            # A short link ("vt.tiktok.com/...") only shows which post it is once yt-dlp has
+            # followed it: stop before Whisper and the model, and never overwrite the row.
+            log.info("Skipping %s: already stored as recipe %d", source_url, existing_id)
+            return IngestResult(recipe_id=existing_id, source_url=source_url, status="skipped")
         transcript, source = choose_transcript(media, cfg)
         inputs = ParseInputs(media.title, media.description, transcript, source)
         has_text = bool(transcript or media.description)
@@ -322,12 +340,12 @@ def ingest_url(
         if cfg.recipe_pages and looks_incomplete(recipe):
             inputs.page, inputs.page_error = read_recipe_page(media.description)
             if inputs.page:
-                recipe = _better(_parse(inputs, cfg), recipe)
+                recipe = _retry_parse(inputs, cfg, recipe)
         if cfg.ocr_mode == "auto" and inputs.on_screen is None and looks_incomplete(recipe):
             log.info("Recipe looks incomplete; checking on-screen text")
             inputs.on_screen = read_video_text(video, cfg)
             if inputs.on_screen:
-                recipe = _better(_parse(inputs, cfg), recipe)
+                recipe = _retry_parse(inputs, cfg, recipe)
         # Last and most expensive: nobody says the method, so watch the video for it. Not for
         # posts whose caption has no list and says the recipe is elsewhere ("DM me for the
         # recipe"): the frames would only give a guess at someone else's recipe.
@@ -351,8 +369,6 @@ def ingest_url(
             sources = ["visual"]
         else:
             sources = ingredient_sources(recipe, source) if recipe.ingredients else []
-        # Prefer yt-dlp's resolved URL (follows short links); fall back to the input.
-        source_url = canonical_url(media.url or url)
         existed = find_recipe_id(conn, source_url) is not None
         title = fallback_title(recipe.title, media)
         status = "ready" if recipe.ingredients else classify_missing_recipe(media.description)
@@ -379,6 +395,7 @@ def ingest_url(
             status=status,
             status_note=note,
         )
+        status = get_status(conn, recipe_id)  # a post without a list keeps the label it had
         save_thumbnail(conn, recipe_id, media.thumbnail_url, cfg.data_dir / "thumbnails")
         return IngestResult(
             recipe_id=recipe_id,
@@ -463,8 +480,9 @@ def reparse_recipe(
         raise ValueError(f"No ingredients could be read from {where}; recipe {recipe_id} left as it was")
     step_times: list[float | None] = []
     shorts: list[str | None] | None = None
-    if not recipe.steps and any(t is not None for t in stored["step_times"]):
-        # The method was read from the video's frames, which aren't saved: keep it.
+    if not recipe.steps and stored["steps"]:
+        # No method this time: keep the stored one, written or read from the video's frames
+        # (which aren't saved), with its island versions and start times.
         recipe = recipe.model_copy(update={"steps": stored["steps"]})
         step_times, shorts = stored["step_times"], stored["short_steps"]
     sources = ingredient_sources(recipe, inputs.transcript_source) if recipe.ingredients else []
@@ -494,6 +512,7 @@ def reparse_recipe(
         status=status,
         status_note=None if recipe.ingredients else stored["status_note"],
     )
+    status = get_status(conn, recipe_id)  # a post without a list keeps the label it had
     return IngestResult(
         recipe_id=recipe_id,
         source_url=stored["source_url"],

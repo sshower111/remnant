@@ -214,3 +214,15 @@ def test_hidden_recipes_leave_lists_and_pantry_but_survive_reingest(client, tmp_
     assert client.get("/api/recipes").json() == []  # re-ingesting doesn't un-hide it
     assert client.patch("/api/recipes/1", json={"hidden": False}).json()["hidden"] is False
     assert [r["id"] for r in client.get("/api/recipes").json()] == [1]
+
+
+def test_list_and_detail_share_updated_at(client, tmp_path):
+    from db import set_short_steps
+
+    listed = client.get("/api/recipes").json()[0]["updated_at"]
+    assert listed and client.get("/api/recipes/1").json()["updated_at"] == listed
+    conn = connect(tmp_path / "recipes.db")
+    set_short_steps(conn, 1, ["Melt the butter", "Add garlic and shrimp"])
+    conn.close()
+    changed = client.get("/api/recipes").json()[0]["updated_at"]
+    assert changed != listed and client.get("/api/recipes/1").json()["updated_at"] == changed

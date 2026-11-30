@@ -111,6 +111,8 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   (Instagram `/reel/` vs `/p/`, `?igsh=`, `youtu.be`, `/shorts/`) to one URL; always store and
   look up through it. Re-ingesting replaces the recipe and its ingredient lines. `batch` skips
   stored URLs before downloading unless `--refresh`; `ingest` updates unless `--skip-existing`.
+  A short link (`vt.tiktok.com/...`) only resolves in yt-dlp, so with skipping on it is checked
+  again after `download_media`, before Whisper or the model, and never overwrites the row.
 - **`db/` is independent of `config.py`.** DB functions take explicit arguments (path, staples);
   the CLI/pipeline pass settings in.
 - **Lazy-import faster-whisper** (inside functions) so DB-only commands and tests stay fast.
@@ -123,8 +125,9 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   parse has < 3 ingredients or no amounts (`ingest.looks_incomplete`), or there is no text at all;
   the video is downloaded separately (`download_video`), frames sampled with ffmpeg `mpdecimate`,
   read with EasyOCR, lines grouped (`ocr.group_lines`) and fuzzy-deduped (`ocr.merge_frame_text`),
-  then re-parsed. The retry is kept only if it has at least as many ingredients. OCR failures
-  are logged and never fail an ingest. Raw text goes in `recipes.on_screen_text`. Lazy-import
+  then re-parsed. The retry is kept only if it has at least as many ingredients. OCR failures,
+  and a retry parse that fails (model timeout), are logged and never fail an ingest
+  (`ingest._retry_parse`, also used for the recipe-page retry). Raw text goes in `recipes.on_screen_text`. Lazy-import
   EasyOCR (inside `pipeline/ocr.py::_reader`), like faster-whisper.
 - **Visual fallback for silent videos** (`RECIPE_VISUAL`: auto | off). `ingest.is_silent`:
   no real captions and Whisper heard < `RECIPE_VISUAL_MIN_WORDS` (5) words, sound tags like
@@ -136,8 +139,8 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   (times snapped to the frames shown). `ingest.merge_visual`: written text wins; frames only
   fill missing steps (times in `recipe_steps.start_seconds`) and, when there's no ingredient
   list, names without amounts (source label `visual`). One video download is shared with OCR
-  (`ingest.VideoFile`). Failures are logged, never fail an ingest. `reparse` keeps steps that
-  have start times when the new parse has none. `video-steps` applies it to stored recipes
+  (`ingest.VideoFile`). Failures are logged, never fail an ingest. `reparse` keeps the stored
+  steps (with their start times and short versions) when the new parse has none. `video-steps` applies it to stored recipes
   (`ingest.steps_from_video`: video download only, stored ingredients kept): by default every
   ready recipe with no steps whose saved transcript is silent; `--todo` adds needs_recipe
   posts (they turn ready if the frames give ingredient names); explicit ids skip the silence
@@ -171,7 +174,7 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   (strings, HowToStep, HowToSection), pasted text files a section after an "Instructions:" /
   "Method:" heading. Stored in `recipe_steps`, replaced on every save. Adding steps made a parse
   ~2 min instead of ~1. `reparse` re-runs the model on stored text (no downloads) and never
-  replaces existing ingredients with an empty parse; `import-page` without `--url` re-fetches the
+  replaces existing ingredients or steps with an empty parse; `import-page` without `--url` re-fetches the
   page imported before (pages stored before steps existed lack instructions).
 - **Short steps.** `recipe_steps.short_text` is a ~50-character version of each step for the
   iOS Dynamic Island / Lock Screen ("Mix the sauce ingredients"), from a second, small model
@@ -190,6 +193,8 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   `needs_recipe` (caption points elsewhere; `status_note` records failures such as a site's 403),
   or `not_recipe` (user confirmed these are non-recipe videos: food vlogs, ads, restaurant
   visits). `save_recipe` forces `ready` when there are lines and leaves NULL when not told;
+  a post saved again still without a list keeps its `needs_recipe`/`not_recipe` label
+  (re-ingest, `batch --refresh`, `reparse`, Check again), since the user may have set it;
   `main.open_db` backfills NULLs via `urls.classify_missing_recipe`. `list` shows only ready,
   `list --todo` the needs_recipe to-do list, `list --all` everything. Empty posts have no
   `ingredient_sources`. `list`/`show`/`ingest` label them; `pipeline/urls.py::recipe_link` and
@@ -197,8 +202,8 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   "Full recipe:" for normal recipes). Pantry search never returns them (no ingredient rows).
   The iPhone app relabels them (`PATCH /api/recipes/{id} {"status"}`, `db.set_status`, never
   for rows with ingredients): "Save for later" = `needs_recipe` (its 🔖 list), "Remove" =
-  `not_recipe`. "Check again" re-ingests with `refresh`; a `needs_recipe` post that still
-  has no list stays `needs_recipe` instead of being re-classified.
+  `not_recipe`. "Check again" re-ingests with `refresh`; a post that still has no list keeps
+  its label.
 - **Caption failures** (e.g. YouTube 429) trigger a retry without captions rather than failing.
 - **Pantry staples** (`RECIPE_PANTRY_STAPLES`: salt, black pepper, water, oil) are excluded from
   scoring entirely, not counted as matched.
@@ -235,7 +240,10 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
   - Thumbnails (`Views/Thumbnail.swift`) are decoded at their drawn size off the main thread
     and cached in memory; photos come from URLCache once downloaded (offline too).
   - Offline (`Store/OfflineStore.swift`): the feed, 🔖 list and every recipe are saved as JSON
-    and shown first; the PC being out of reach keeps them with an "Offline" tag. API calls
+    and shown first, then refreshed at launch; the PC being out of reach keeps them with an
+    "Offline" tag. A saved recipe is fetched again when the list's `updated_at` differs from
+    its own (`RecipeStore.saveChangedRecipes`): every `db/repository.py` write that changes
+    what the app shows bumps it (`_NOW`, millisecond precision), marks don't. API calls
     time out after 8 s. Marks and Check again need the PC; search works offline.
   - Cooking progress (step in focus, done steps, the step timer) lives on the phone
     (`Shared/CookingProgress.swift`, UserDefaults), shared with the Live Activity.

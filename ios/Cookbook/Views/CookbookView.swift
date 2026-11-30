@@ -107,7 +107,8 @@ struct CookbookView: View {
             .navigationDestination(for: Int.self) { RecipeDetailView(recipeId: $0) }
         }
         .tint(.ember)
-        .task { if store.recipes == nil { await store.load() } }
+        // At launch: the saved copy is already on screen; refresh it (and changed recipes) from the PC.
+        .task { await store.load() }
         .task { await loadIngredients() }
         .task { await store.watchIngestJobs() }
         .sheet(isPresented: $showSettings) { SettingsView() }

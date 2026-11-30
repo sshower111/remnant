@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     favorite          INTEGER NOT NULL DEFAULT 0,
     tried             INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    -- When what the app shows of the recipe last changed (repository._NOW, to the
+    -- millisecond): the app fetches its saved copy again when this differs.
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

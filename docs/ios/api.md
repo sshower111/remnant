@@ -21,6 +21,12 @@ recipes, so field names, types and nulls are exactly what the app will receive.
 - `GET /api/recipes` returns only `status == "ready"` recipes by default. `?status=todo`
   (recipe is elsewhere: blog, bio link) and `?status=all` exist; the app only needs the default.
 - Errors are HTTP status codes with `{"detail": "..."}` (404 for an unknown recipe).
+- `updated_at` (list and detail) changes whenever anything in that recipe's detail changes
+  (re-ingest, `reparse`, `import-page`, `video-steps`, `shorten-steps`, `renormalize`, a new
+  thumbnail, a status change), but not for `favorite` / `tried` / `hidden`. Compare it as an
+  opaque string: when a list item's value differs from the saved copy's, fetch the detail
+  again. Rows saved before 2026-11-30 have second precision ("2026-11-03 20:15:02"), newer
+  changes millisecond precision ("2026-11-30 10:15:42.123").
 - Step progress (which step, which are done) is **not** stored on the server; keep it on the
   phone. `favorite` / `tried` are stored on the server (`PATCH`).
 - There is **no cook time** in the data (posts rarely state one and the parser doesn't extract
@@ -63,8 +69,9 @@ that job. A job looks like:
 `updated` | `skipped`. `recipe_status`: `ready` (has ingredients), `needs_recipe` (the post
 points elsewhere; `message` may say why the page failed) or `not_recipe`. 422 when the text has
 no link; 503 when the server runs without the pipeline (tests). `"refresh": true` re-downloads
-a stored post (the app's "Check again"); a post saved as `needs_recipe` stays `needs_recipe`
-if it still has no list.
+a stored post (the app's "Check again"); a post that still has no list keeps its label
+(`needs_recipe` or `not_recipe`). Without `refresh`, a short link (`vt.tiktok.com/...`) to a
+stored post is followed first and then finishes as `skipped`, a few seconds later than a full link.
 
 Pantry search normalizes on the server ("2 large eggs" -> `egg`), so send what the user typed.
 Staples (salt, black pepper, water, oil) are ignored unless `include_staples=true`. Results
@@ -85,6 +92,7 @@ struct RecipeSummary: Codable, Identifiable, Hashable {
     var tried: Bool
     let thumbnailUrl: String?
     let platform: String?        // "instagram" | "youtube" | "tiktok" | null
+    let updatedAt: String?       // compare with the saved Recipe's to refetch it
 }
 
 struct Recipe: Codable, Identifiable {
@@ -98,6 +106,7 @@ struct Recipe: Codable, Identifiable {
     var tried: Bool
     let thumbnailUrl: String?
     let recipePageUrl: String?
+    let updatedAt: String?
     let video: Video
     let ingredients: [Ingredient]
     let steps: [Step]
@@ -157,7 +166,8 @@ first letter capitalised, captions with `#hashtags` stripped.
     "favorite": false,
     "tried": false,
     "thumbnail_url": null,
-    "platform": "youtube"
+    "platform": "youtube",
+    "updated_at": "2026-11-03 19:02:11.508"
   },
   {
     "id": 1,
@@ -170,7 +180,8 @@ first letter capitalised, captions with `#hashtags` stripped.
     "favorite": true,
     "tried": false,
     "thumbnail_url": "/api/recipes/1/thumbnail",
-    "platform": "instagram"
+    "platform": "instagram",
+    "updated_at": "2026-11-03 19:02:11.493"
   }
 ]
 ```
@@ -189,6 +200,7 @@ first letter capitalised, captions with `#hashtags` stripped.
   "tried": false,
   "thumbnail_url": "/api/recipes/1/thumbnail",
   "recipe_page_url": null,
+  "updated_at": "2026-11-03 19:02:11.493",
   "video": {
     "url": "https://www.instagram.com/p/EXAMPLE123/",
     "platform": "instagram",
