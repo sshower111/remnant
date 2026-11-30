@@ -1,10 +1,18 @@
 import Foundation
 import Observation
 
+/// A favorite / cooked change made while the PC was out of reach, waiting to be sent.
+nonisolated struct PendingMark: Codable {
+    var favorite: Bool?
+    var tried: Bool?
+}
+
 /// The cookbook list, opened recipes and the user's marks, shared by every screen.
 ///
 /// Starts from the phone's saved copy (OfflineStore) and refreshes it from the PC; when the
 /// PC can't be reached, the saved copy stays on screen and `offlineSince` says how old it is.
+/// Links shared or pasted and marks changed meanwhile wait on the phone and are sent when the
+/// PC answers again (`sendPending`).
 @Observable
 final class RecipeStore {
     enum Mark { case favorite, tried }
@@ -29,6 +37,15 @@ final class RecipeStore {
     private var savedAt: Date?
     /// A pull-to-refresh is running (the feed shows the refreshing chef).
     private(set) var isRefreshing = false
+    /// Links shared or pasted while the PC was out of reach, oldest first (shared with the
+    /// share sheet through PendingLinks); shown above the feed until they're sent.
+    private(set) var pendingLinks: [PendingLink] = []
+    /// Favorite / cooked changes made while the PC was out of reach, by recipe id.
+    private var pendingMarks: [Int: PendingMark] = [:] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(pendingMarks), forKey: Self.pendingMarksKey) }
+    }
+    private static let pendingMarksKey = "pendingMarks"
+    private var isSendingPending = false
 
     init() {
         if let list = OfflineStore.loadList() {
@@ -37,20 +54,29 @@ final class RecipeStore {
         }
         saved = OfflineStore.loadList(named: "saved")?.recipes ?? []
         details = OfflineStore.loadRecipes()
+        pendingLinks = PendingLinks.all()
+        pendingMarks = UserDefaults.standard.data(forKey: Self.pendingMarksKey)
+            .flatMap { try? JSONDecoder().decode([Int: PendingMark].self, from: $0) } ?? [:]
     }
 
     func load() async {
         do {
             let api = try APIClient.current()
             let fresh = try await api.recipes()
+            // The PC answers: first send what waited on the phone while it was out of reach.
+            let sent = await sendPending()
             let kept = (try? await api.recipes(status: "todo")) ?? saved
             recipes = fresh
             saved = kept
+            // The list was read before the marks reached the PC; show them as they are now.
+            for (id, change) in sent.merging(pendingMarks, uniquingKeysWith: { _, unsent in unsent }) {
+                apply(change, to: id)
+            }
             error = nil
             offlineSince = nil
             savedAt = .now
-            OfflineStore.saveList(fresh)
-            OfflineStore.saveList(kept, named: "saved")
+            if let recipes { OfflineStore.saveList(recipes) }
+            OfflineStore.saveList(saved, named: "saved")
             OfflineStore.prune(keeping: Set((fresh + kept).map(\.id)))
             await saveChangedRecipes(fresh + kept)
         } catch {
@@ -74,7 +100,15 @@ final class RecipeStore {
     func watchIngestJobs() async {
         while !Task.isCancelled {
             var wait: Double = 30  // PC out of reach, or nothing running: check now and then
+            pendingLinks = PendingLinks.all()  // the share sheet may have saved one meanwhile
             if let jobs = try? await APIClient.current().ingestJobs() {
+                if !pendingLinks.isEmpty || !pendingMarks.isEmpty {
+                    // Back in reach (home again, or the PC was switched on).
+                    let waiting = pendingLinks.count
+                    let sent = await sendPending()
+                    if !sent.isEmpty { await load() }
+                    if pendingLinks.count < waiting { continue }  // read the jobs again, new ones included
+                }
                 let wasActive = Set(ingestJobs.filter(\.isActive).map(\.id))
                 let hourAgo = Date.now.addingTimeInterval(-3600)
                 ingestJobs = jobs.filter { job in
@@ -102,21 +136,75 @@ final class RecipeStore {
     }
 
     /// "Check again": the PC re-downloads and re-reads the post (the creator may have added
-    /// the recipe since). The job shows above the feed like a share.
-    func checkAgain(_ recipe: Recipe) async throws {
-        let job = try await APIClient.current().ingest(recipe.video.url, refresh: true)
+    /// the recipe since). The job shows above the feed like a share. Returns false when the PC
+    /// was out of reach and the request waits on the phone instead.
+    @discardableResult
+    func checkAgain(_ recipe: Recipe) async throws -> Bool {
+        try await addLink(recipe.video.url, refresh: true)
+    }
+
+    /// A reel link pasted in the app (the same as sharing it to Remnant): the PC adds it in the
+    /// background and the job shows above the library. Returns false when the PC was out of
+    /// reach: the link then waits on the phone (shown above the library) and goes later.
+    @discardableResult
+    func addLink(_ url: String, refresh: Bool = false) async throws -> Bool {
+        do {
+            show(try await APIClient.current().ingest(url, refresh: refresh))
+            return true
+        } catch let error as URLError {
+            guard PendingLinks.add(url, refresh: refresh) else { throw error }
+            pendingLinks = PendingLinks.all()
+            return false
+        }
+    }
+
+    /// The ✕ on a link waiting to be sent: forget it.
+    func dismissPending(_ link: PendingLink) {
+        PendingLinks.remove(link.url)
+        pendingLinks = PendingLinks.all()
+    }
+
+    private func show(_ job: IngestJob) {
         ingestJobs.removeAll { $0.id == job.id }
         ingestJobs.insert(job, at: 0)
         checkJobsNow = true
     }
 
-    /// A reel link pasted in the app (the same as sharing it to Remnant): the PC adds it in the
-    /// background and the job shows above the library.
-    func addLink(_ url: String) async throws {
-        let job = try await APIClient.current().ingest(url)
-        ingestJobs.removeAll { $0.id == job.id }
-        ingestJobs.insert(job, at: 0)
-        checkJobsNow = true
+    /// Sends what waited on the phone while the PC was out of reach: marks first, then links
+    /// (their jobs show above the feed). Stops as soon as the PC is out of reach again; what
+    /// the PC refuses for good (a recipe gone, text without a link) is dropped. Returns the
+    /// marks that were sent.
+    private func sendPending() async -> [Int: PendingMark] {
+        pendingLinks = PendingLinks.all()
+        // The launch load and the job polling can both get here at once: send everything once.
+        guard !isSendingPending, !pendingLinks.isEmpty || !pendingMarks.isEmpty,
+              let api = try? APIClient.current() else { return [:] }
+        isSendingPending = true
+        defer { isSendingPending = false }
+        var sent: [Int: PendingMark] = [:]
+        for (id, change) in pendingMarks {
+            do {
+                _ = try await api.setMarks(recipeId: id, favorite: change.favorite, tried: change.tried)
+                sent[id] = change
+            } catch is URLError {
+                return sent
+            } catch {}  // the recipe is gone
+            pendingMarks[id] = nil
+        }
+        for link in pendingLinks {
+            do {
+                show(try await api.ingest(link.url, refresh: link.refresh))
+            } catch is URLError {
+                break
+            } catch APIError.http(let status, _) where (400..<500).contains(status) {
+                // e.g. 422, no link in the text: it would never go through.
+            } catch {
+                break  // the server is having trouble: try again later
+            }
+            PendingLinks.remove(link.url)
+        }
+        pendingLinks = PendingLinks.all()
+        return sent
     }
 
     /// Swipe-to-remove: gone from the feed at once, hidden on the PC (kept in its database, so
@@ -157,7 +245,8 @@ final class RecipeStore {
     func loadRecipe(_ id: Int) async throws {
         let recipe = try await APIClient.current().recipe(id: id)
         details[id] = recipe
-        OfflineStore.saveRecipe(recipe)
+        if let change = pendingMarks[id] { apply(change, to: id) }  // not on the PC yet
+        if let recipe = details[id] { OfflineStore.saveRecipe(recipe) }
     }
 
     /// Fetches, one at a time and quietly, the recipes this phone has no copy of, or an older
@@ -182,7 +271,8 @@ final class RecipeStore {
         }
     }
 
-    /// Flips a mark at once and puts it back if the server refuses.
+    /// Flips a mark at once and puts it back if the server refuses. While the PC is out of
+    /// reach the change is kept and sent later (`sendPending`).
     func toggle(_ mark: Mark, for id: Int) async {
         guard let current = value(of: mark, for: id) else { return }
         let value = !current
@@ -194,13 +284,36 @@ final class RecipeStore {
                 tried: mark == .tried ? value : nil)
             set(.favorite, marks.favorite, for: id)
             set(.tried, marks.tried, for: id)
+            if var change = pendingMarks[id] {  // an older offline change to this mark is outdated now
+                switch mark {
+                case .favorite: change.favorite = nil
+                case .tried: change.tried = nil
+                }
+                pendingMarks[id] = change.favorite == nil && change.tried == nil ? nil : change
+            }
+            if let recipes { OfflineStore.saveList(recipes) }
+            OfflineStore.saveList(saved, named: "saved")
+            if let recipe = details[id] { OfflineStore.saveRecipe(recipe) }
+        } catch is URLError {
+            var change = pendingMarks[id] ?? PendingMark()
+            switch mark {
+            case .favorite: change.favorite = value
+            case .tried: change.tried = value
+            }
+            pendingMarks[id] = change
             if let recipes { OfflineStore.saveList(recipes) }
             OfflineStore.saveList(saved, named: "saved")
             if let recipe = details[id] { OfflineStore.saveRecipe(recipe) }
         } catch {
-            // Marks live on the PC, so they can't change while it's out of reach.
-            set(mark, current, for: id)
+            set(mark, current, for: id)  // refused (e.g. the recipe is gone)
         }
+    }
+
+    /// A mark change not on the PC yet, shown in the lists and the recipe, and saved with them.
+    private func apply(_ change: PendingMark, to id: Int) {
+        if let favorite = change.favorite { set(.favorite, favorite, for: id) }
+        if let tried = change.tried { set(.tried, tried, for: id) }
+        if let recipe = details[id] { OfflineStore.saveRecipe(recipe) }
     }
 
     func thumbnailURL(_ path: String?) -> URL? {

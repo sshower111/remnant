@@ -394,7 +394,11 @@ struct RecipeDetailView: View {
                     checkError = nil
                     checkRequested = true
                     Task {
-                        do { try await store.checkAgain(recipe) } catch {
+                        do {
+                            if try await !store.checkAgain(recipe) {
+                                checkError = "Saved on your phone: Remnant checks again once it can reach the recipe server."
+                            }
+                        } catch {
                             checkError = store.offlineSince != nil
                                 ? "Checking again needs the recipe server, which is out of reach right now."
                                 : "Couldn't reach the recipe server: \(error.localizedDescription)"

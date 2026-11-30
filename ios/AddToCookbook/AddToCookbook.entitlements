@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyLists-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Shared by the app and the share sheet: links shared while the PC is out of reach wait
+	     here (Shared/PendingLinks.swift). A free Apple ID can't use App Groups; this works. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.sshower111.Cookbook.shared</string>
+	</array>
+</dict>
+</plist>

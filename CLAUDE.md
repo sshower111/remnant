@@ -1,4 +1,4 @@
-# Remnant (repo: recipe-pantry-app)
+# Remnant (repo: remnant)
 
 A local pipeline that ingests cooking shorts/reels, extracts text/audio ingredients locally,
 normalizes them into structured JSON, stores them in SQLite, and lets the user query recipes
@@ -57,6 +57,7 @@ main.py          argparse CLI: init-db | ingest | batch | search | pantry | list
                  renormalize | thumbnails
 api/app.py       FastAPI JSON server for the iPhone app (create_app(db_path, thumbnails_dir, staples, ingest))
 api/jobs.py      in-memory queue for links shared from the phone (POST /api/ingest)
+scripts/windows/ PC: run the API as the "Remnant server" logon task (install / restart / run)
 ios/             Xcode project: Cookbook (= Remnant) app, CookingActivity (Live Activity), AddToCookbook (share
                  extension), Shared/ (both app and widget), tools/ + Art/ (cook flipbook font)
 docs/ios/        iOS app runbook and API contract
@@ -85,6 +86,8 @@ python main.py video-steps [<id> ...] [--todo] [--refresh] [--dry-run]   # steps
 python main.py renormalize [--dry-run]   # after normalizer/ALIASES edits
 python main.py thumbnails [--refresh]    # save video thumbnails to data/thumbnails/
 uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on the PC)
+.\scripts\windows\install-server.ps1   # PC, once: start the API at Windows logon (scheduled task)
+.\scripts\windows\restart-server.ps1   # PC, after `git pull`
 ```
 
 ## Design Rules & Conventions
@@ -244,7 +247,11 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
     "Offline" tag. A saved recipe is fetched again when the list's `updated_at` differs from
     its own (`RecipeStore.saveChangedRecipes`): every `db/repository.py` write that changes
     what the app shows bumps it (`_NOW`, millisecond precision), marks don't. API calls
-    time out after 8 s. Marks and Check again need the PC; search works offline.
+    time out after 8 s. Search works offline. While the PC is out of reach, links shared or
+    pasted, Check again and favorite/cooked marks wait on the phone and are sent when it
+    answers again (`RecipeStore.sendPending`: on load and on the feed's job polling): links
+    in `Shared/PendingLinks.swift` (a Keychain item, below), marks in UserDefaults
+    (`pendingMarks`). Remove and Save for later still need the PC.
   - Cooking progress (step in focus, done steps, the step timer) lives on the phone
     (`Shared/CookingProgress.swift`, UserDefaults), shared with the Live Activity.
   - Recipe screen: photo first, Start cooking / "Resume · Step N" as the one primary pill;
@@ -306,7 +313,11 @@ uvicorn api.app:app --host 0.0.0.0 --port 8000   # API for the iPhone app (on th
     "Adding..." cards. The extension can't read the app's Settings (no App Group on a free
     Apple ID), so its server address is hard-coded: keep it in sync with
     `APIClient.defaultServerURL` (`http://192.168.2.23:8000`; give the PC that address with a
-    DHCP reservation so it doesn't change).
+    DHCP reservation so it doesn't change). When the PC can't be reached it saves the link
+    with `PendingLinks` ("Saved on your phone") for the app to send: a Keychain item shared
+    through the same `keychain-access-groups` entitlement in both targets
+    (`<team>.com.sshower111.Cookbook.shared`), which free signing allows where App Groups
+    aren't.
   - Free Apple ID signing: the app must be re-installed every 7 days.
 - Downloaded media is deleted after ingest unless `RECIPE_KEEP_MEDIA=true`.
 
@@ -318,7 +329,11 @@ everything):
 - **Windows PC = backend.** Pipeline (yt-dlp, faster-whisper, Ollama `qwen3.5:9b`), SQLite
   (`data/recipes.db`) and `uvicorn api.app:app --host 0.0.0.0 --port 8000`. Ingest, `reparse`,
   `import-page` and other data commands run there; it has the authoritative database. Changes
-  to `api/` or `db/` reach it via git (push here, pull there, restart uvicorn).
+  to `api/` or `db/` reach it via git (push here, pull there, restart uvicorn). The PC's
+  checkout is `C:\Users\Keith\projects\remnant` on `main` (it sat on an old feature branch
+  until 2026-11-30). uvicorn runs as the "Remnant server" scheduled task at logon
+  (`scripts/windows/install-server.ps1`, output in `data\server.log`); after a pull,
+  `scripts\windows\restart-server.ps1` restarts it.
 - **MacBook Air (Apple M1, 16 GB) = development client only.** Xcode, Claude Code, git,
   pytest. Do **not** run Ollama models, the pipeline, `uvicorn` or iOS Simulators here. Build
   the iOS app for and run it on the physical iPhone (`xcodebuild ... -configuration Release
@@ -346,4 +361,4 @@ everything):
 - OCR verified on a synthetic text-only video (all lines read, parsed correctly) and on the real
   Instagram reel (`RECIPE_OCR=always`: 60 frames, ~4.5 min total vs ~1.5 min without). Not yet
   tested on a real reel whose ingredients appear only on screen.
-- Public on GitHub: https://github.com/sshower111/recipe-pantry-app (MIT).
+- Public on GitHub: https://github.com/sshower111/remnant (MIT).

@@ -334,6 +334,9 @@ python main.py thumbnails                        # once: thumbnails for recipes 
 uvicorn api.app:app --host 0.0.0.0 --port 8000   # from the project root, with the venv active
 ```
 
+On Windows, `.\scripts\windows\install-server.ps1` starts the server at every logon instead
+(`restart-server.ps1` after a `git pull`).
+
 Then open `ios/Cookbook.xcodeproj` in Xcode, set the signing team, and run it on an iPhone
 (iOS 17+) on the same Wi-Fi. Set the server address in the app's Settings, and in
 `AddToCookbook/ShareViewController.swift` for the share sheet. With a free Apple ID the install

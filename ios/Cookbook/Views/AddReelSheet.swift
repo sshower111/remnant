@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// "+" in the library: how to add reels from the share sheet, and Paste for a copied link (sent to
-/// the PC the same way the share sheet sends it, POST /api/ingest).
+/// the PC the same way the share sheet sends it, POST /api/ingest; kept on the phone and sent
+/// later when the PC is out of reach).
 struct AddReelSheet: View {
     @Environment(RecipeStore.self) private var store
     @Environment(\.dismiss) private var dismiss

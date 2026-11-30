@@ -4,7 +4,8 @@
 //
 //  The "Remnant" entry in the share sheet: sends the shared post's link to the PC
 //  (POST /api/ingest, docs/ios/api.md), which downloads and parses it in the background.
-//  The new recipe then appears in the app's feed.
+//  The new recipe then appears in the app's feed. When the PC is out of reach (away from
+//  home), the link waits on the phone (Shared/PendingLinks.swift) and the app sends it later.
 //
 
 import SwiftUI
@@ -36,6 +37,7 @@ final class ShareModel {
     enum Phase: Equatable {
         case sending
         case adding           // queued on the PC
+        case savedForLater    // PC out of reach: waiting on the phone (PendingLinks)
         case alreadyThere(String?)
         case failed(String)
     }
@@ -78,7 +80,14 @@ final class ShareModel {
                 close()
             }
         } catch {
-            phase = .failed("Couldn't reach the recipe server at \(serverURL.host() ?? "?"). Check your connection and try again.")
+            // Away from home (or the PC is off): keep the link for the app to send later.
+            guard PendingLinks.add(text) else {
+                phase = .failed("Couldn't reach the recipe server. Check your connection and try again.")
+                return
+            }
+            phase = .savedForLater
+            try? await Task.sleep(for: .seconds(2.5))
+            close()
         }
     }
 
@@ -142,7 +151,7 @@ struct ShareView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.canvas)
-        .sensoryFeedback(.success, trigger: model.phase) { _, phase in phase == .adding }
+        .sensoryFeedback(.success, trigger: model.phase) { _, phase in phase == .adding || phase == .savedForLater }
     }
 
     @ViewBuilder
@@ -150,6 +159,7 @@ struct ShareView: View {
         switch model.phase {
         case .sending: AnimatedChefView(.loading, size: 88)  // the pixel chef (Shared/)
         case .adding, .alreadyThere: Image(systemName: "checkmark.circle")
+        case .savedForLater: Image(systemName: "tray.and.arrow.down")
         case .failed: Image(systemName: "exclamationmark.triangle")
         }
     }
@@ -158,6 +168,7 @@ struct ShareView: View {
         switch model.phase {
         case .sending: "Sending to Remnant…"
         case .adding: "Sent to Remnant"
+        case .savedForLater: "Saved on your phone"
         case .alreadyThere: "Already in Remnant"
         case .failed: "Couldn't add it"
         }
@@ -167,6 +178,7 @@ struct ShareView: View {
         switch model.phase {
         case .sending: "Sending the link to Remnant."
         case .adding: "Remnant is reading the video. The recipe shows up in a few minutes."
+        case .savedForLater: "Remnant can't reach the recipe server right now. Open Remnant when you're home and it adds the reel then."
         case .alreadyThere(let title): title.map { "“\($0)” is in your library already." } ?? "This reel is in your library already."
         case .failed(let message): message
         }

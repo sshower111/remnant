@@ -94,7 +94,12 @@ The code is on GitHub. **The data is not**, and must never be committed (the rep
 The server runs on the Windows PC (see the revision note at the top).
 
 - On the PC, start the API with `uvicorn api.app:app --host 0.0.0.0 --port 8000` (the default
-  `127.0.0.1` only accepts the PC itself).
+  `127.0.0.1` only accepts the PC itself). To have it start by itself whenever you log in to
+  Windows, run `.\scripts\windows\install-server.ps1` once from the project folder; after a
+  `git pull`, `.\scripts\windows\restart-server.ps1` restarts it (output: `data\server.log`).
+- Away from home the app keeps working from its saved copy. Reels shared or pasted, Check
+  again and favorite/cooked marks wait on the phone and are sent the next time Remnant opens
+  where it can reach the server.
 - Windows Firewall: allow Python on **Private** networks when Windows asks, or add an inbound
   rule for TCP 8000. The home Wi-Fi must be a Private network, not Public.
 - Use the PC's LAN IP (`ipconfig` -> IPv4 Address), e.g. `http://192.168.2.20:8000`. Give

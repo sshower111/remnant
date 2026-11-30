@@ -135,8 +135,9 @@ struct CookbookView: View {
                     pantry.padding(.top, Spacing.l)
                 }
                 filterPicker.padding(.top, Spacing.l)
-                if !store.ingestJobs.isEmpty {
+                if !store.ingestJobs.isEmpty || !store.pendingLinks.isEmpty {
                     VStack(spacing: Spacing.xs) {
+                        ForEach(store.pendingLinks) { pendingRow($0) }
                         ForEach(store.ingestJobs) { jobRow($0) }
                     }
                     .padding(.top, Spacing.m)
@@ -350,6 +351,22 @@ struct CookbookView: View {
         } else {
             jobStatus(job)
         }
+    }
+
+    /// A link shared or pasted while the PC was out of reach, waiting on the phone to be sent.
+    private func pendingRow(_ link: PendingLink) -> some View {
+        let address = link.url.split(whereSeparator: \.isWhitespace).first { $0.hasPrefix("http") }
+        let source = address.flatMap { URL(string: String($0))?.host() }?.replacing("www.", with: "") ?? "a link"
+        return StatusRow(title: link.refresh ? "Waiting to check \(source) again" : "Waiting to add a reel from \(source)",
+                         detail: "Saved on your phone. Remnant sends it once it can reach the recipe server.",
+                         onDismiss: { store.dismissPending(link) }) {
+            Image(systemName: "tray.and.arrow.down")
+                .font(.title2)
+                .foregroundStyle(Color.ember)
+        } actions: {
+            EmptyView()
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func jobStatus(_ job: IngestJob) -> some View {
